@@ -16,6 +16,27 @@ def once(s, a, b):
     assert s.count(a) >= 1, a
     return s.replace(a, b, 1)
 
+# an older Main with no screenshots (the MiSTer wrapper in neofreno's Quake / Duke3D: no request_screenshot, which
+# Main's scaler.cpp has had since 2022): declared in its scaler.h and a no-op in phosphor_compat.cpp, so phosphor.cpp
+# (the same file as Phosphor's Main) builds as it is; Phosphor's screenshot combo does nothing in that Main
+def _defines(name):
+    for base, _, fs in os.walk(d):
+        for f in fs:
+            if f.endswith(('.cpp', '.c')) and f not in ('phosphor.cpp', 'phosphor_link.cpp'):
+                if re.search(r'(?m)^\w[^;\n]*\b%s\s*\([^;]*\)\s*(\{|$)' % name, open(os.path.join(base, f), errors='surrogateescape').read()):
+                    return True
+    return False
+if not _defines('request_screenshot'):
+    def decl(s):
+        line = 'void request_screenshot(char *cmd, int scaled = 0);   // Phosphor\'s link: no screenshots in this Main (phosphor_compat.cpp)\n'
+        i = s.rfind('#endif')
+        return s[:i] + line + s[i:] if i >= 0 else s.rstrip('\n') + '\n' + line
+    edit('scaler.h', decl)
+    with open(os.path.join(d, 'phosphor_compat.cpp'), 'w') as f:
+        f.write('// Phosphor\'s in-game link (hooks.py): what phosphor.cpp calls that this older Main doesn\'t have\n'
+                '#include "scaler.h"\n\nvoid request_screenshot(char *, int) {}   // (no screenshots in this Main)\n')
+    print('compat: request_screenshot (none in this Main)')
+
 # the UI loop (main.cpp, and scheduler.cpp's coroutine): phosphor_poll() beside the shim's
 for f in ('main.cpp', 'scheduler.cpp'):
     def add_poll(s):
@@ -83,10 +104,15 @@ edit('menu.cpp', menu)
 # input.cpp: the controllers to Phosphor while its screen is over the game (or its text menu is in the OSD)
 def inp(s):
     s = once(s, '#include "input.h"\n', '#include "input.h"\n#include "phosphor.h"   // Phosphor\'s in-game link\n#include "phosphor_disc.h"\n')
-    return once(s, '\t\telse if (video_fb_state())\n',
-                '\t\telse if ((video_fb_state() || phosphor_ingame_text()) && phosphor_pad(mask, press))\n'
-                '\t\t{\n\t\t\t// Phosphor\'s shell has the screen: the button went to it, mapped the way MiSTer has it\n\t\t}\n'
-                '\t\telse if (video_fb_state())\n')
+    # (stock Main's "else if (video_fb_state())"; a fork may add to it: Zaparoo's "|| alt_launcher_active()", 3S-ARM's
+    # "&& !input_joy_passthrough". Phosphor's branch goes before it and takes a button only while Phosphor's own
+    # menu is shown (phosphor_pad), so the fork's branch still gets every other one)
+    m = re.search(r'(?m)^\t\telse if \(video_fb_state\(\)(?: (?:\|\||&&) [^\n]*)?\)\n', s)
+    assert m, 'input.cpp: else if (video_fb_state())'
+    return (s[:m.start()] +
+            '\t\telse if ((video_fb_state() || phosphor_ingame_text()) && phosphor_pad(mask, press))\n'
+            '\t\t{\n\t\t\t// Phosphor\'s shell has the screen: the button went to it, mapped the way MiSTer has it\n\t\t}\n'
+            + s[m.start():])
 edit('input.cpp', inp)
 print('hooks in', d)
 
