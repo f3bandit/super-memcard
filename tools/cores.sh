@@ -1,5 +1,6 @@
 #!/bin/bash
-# The console cores Super MemCard builds against: MiSTer-devel's repos, as submodules in cores/,
+# The console cores Super MemCard builds against: MiSTer-devel's repos through their Edo Tensei forks
+# (f3bandit/EdoTensei_<core>_MiSTer, the same commits), as submodules in cores/,
 # each pinned to an upstream commit. Our changes are patches (patches/), applied at build time,
 # so taking a new upstream version is moving a pin, never a merge inside a fork.
 #
