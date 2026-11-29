@@ -27,6 +27,12 @@
 //   launch <path>          load a core (.rbf) or a .mgl/.mra, like MiSTer_cmd load_core (under /media only)
 //   (Main's OSD has "Launch Phosphor": first on MiSTer's System page, and on a core's System page under
 //   Video processing; holding the menu button 2 s in MiSTer's menu does the same: phosphor_start)
+//   buttons                the running core's buttons as Main has them (its J line, or the .mra's <buttons names>):
+//                          {"ok":true,"names":["Fire 1",...,"Coin","Service","Test"],"test":[n,...],"service":[n,...]}:
+//                          test = the buttons that open a game's test menu (Test, Advance, Diagnostic, Self Test),
+//                          service = the ones only called Service (on many boards a free credit, on some the menu)
+//   press N [MS]           hold the core's button N (0 = its first, as in "names") on player 1 for MS ms (default
+//                          400, at most 5000), as a cabinet's Test switch is pressed: Phosphor's Service menu
 //   subscribe              this connection also gets events:
 //                          {"event":"core","name":"SNES"} {"event":"menu_button"} {"event":"osd","open":true}
 //                          {"event":"show"}: Launch Phosphor was chosen in Main's menu while the shell
@@ -57,6 +63,11 @@
 //   map_skip               skip this step (the D-pad test, a stick, X/Y/L/R/Select/Start)
 //   map_cancel             stop, nothing saved (the controller keeps its old mapping); so do Esc on a
 //                          keyboard and Select + Start together on the controller
+//   map_start core         in a game (Phosphor's in-game menu): the core's own buttons, as its OSD's "Define
+//                          buttons" (the core's mapping file): steps 0..3 right left down up, then the core's buttons
+//                          in its order, each event with its "name"; Hold Right skips one, Hold Left goes back,
+//                          Hold Select cancels, Hold Start finishes. A controller MiSTer's menu has no mapping for
+//                          yet ends it: {"event":"map","done":true,"saved":false,"error":"..."}
 //   map_state              {"ok":true,"on":true,"step":N,"dev":"2dc8:6013"}
 //   events to the owner:   {"event":"map","step":N,"dev":"2dc8:6013"} at each step, then
 //                          {"event":"map","done":true,"saved":true|false,"file":"input_2dc8_6013_v3.map"}
@@ -146,7 +157,7 @@ int input_map_running(void);
 void input_map_jump(int to);
 uint32_t input_map_dev_vidpid(void);
 const char *input_map_file(void);
-static struct { int client, step; uint32_t dev; } mp = { -1, -100, 0 };
+static struct { int client, step; uint32_t dev; int core; } mp = { -1, -100, 0, 0 };   // core: in a game, its step count
 // MiSTer's menu mapping (joymap v4, as its MENU_JOYSYSMAP): the D-pad test (-6, -5), the sticks (-4 to -1), then D-pad 0-3,
 // A B X Y L R 4-9, L2 R2 L3 R3 10-13, Select Start 14-15, Menu, OK, Back 16-18; done at 19
 #define MAP_COUNT (SYS_MAP_POS_OSD + 3)
@@ -196,26 +207,52 @@ static void ph_init(void)
 static void drop(int i);
 static void send_line(int i, const char *s);
 
+// a core button held for the frontend (press N MS): input.cpp ORs it into the player's buttons every loop
+static struct { int player; uint32_t mask; unsigned long until; } jhold;
+static int jhold_seen;              // input.cpp asks each loop: this Main has the hook (a linked Main may not)
+uint32_t phosphor_joy_extra(int player)
+{
+	jhold_seen = 1;
+	if (!jhold.mask) return 0;
+	if (CheckTimer(jhold.until)) { jhold.mask = 0; return 0; }
+	return player == jhold.player ? jhold.mask : 0;
+}
+
+// a button that opens a game's test menu (2), or one only called Service (1), by its name (MRAs and cores name
+// them their own way: "Test", "Advance" (Williams), "Test Advance" (Qix), "Diagnostic"; "Service Credit" is a coin)
+static int service_name(const char *n)
+{
+	char l[64];
+	int k = 0;
+	for (; n[k] && k < 63; k++) l[k] = (n[k] >= 'A' && n[k] <= 'Z') ? n[k] + 32 : n[k];
+	l[k] = 0;
+	if (strstr(l, "coin") || strstr(l, "credit") || strstr(l, "slew") || strstr(l, "next")) return 0;
+	if (strstr(l, "test") || strstr(l, "advance") || strstr(l, "diagnos")) return 2;
+	return strstr(l, "service") ? 1 : 0;
+}
+
 static void map_dev(char *out, size_t n, uint32_t vp)
 {
 	if (vp) snprintf(out, n, "%04x:%04x", vp >> 16, vp & 0xFFFF);
 	else out[0] = 0;
 }
 
-static void map_end(int saved)
+static void map_end(int saved, const char *err = NULL)
 {
-	char ev[256], file[128];
+	char ev[384], file[128];
 	snprintf(file, sizeof(file), "%s", saved ? input_map_file() : "");
 	finish_map_setting(saved ? 0 : 1);
 	phosphor_mapping = 0;
 	phosphor_map_vidpid = 0;
 	if (mp.client >= 0 && cl[mp.client].fd >= 0)
 	{
-		snprintf(ev, sizeof(ev), "{\"event\":\"map\",\"done\":true,\"saved\":%s,\"file\":\"%s\"}", saved ? "true" : "false", file);
+		snprintf(ev, sizeof(ev), "{\"event\":\"map\",\"done\":true,\"saved\":%s,\"file\":\"%s\"%s%s%s}", saved ? "true" : "false", file,
+			err ? ",\"error\":\"" : "", err ? err : "", err ? "\"" : "");
 		send_line(mp.client, ev);
 	}
 	mp.client = -1;
 	mp.step = -100;
+	mp.core = 0;
 }
 
 static void map_command(int i, const char *arg)
@@ -227,6 +264,24 @@ static void map_command(int i, const char *arg)
 		snprintf(out, sizeof(out), "{\"ok\":true,\"on\":%s,\"step\":%d,\"dev\":\"%s\"}", phosphor_mapping ? "true" : "false",
 			phosphor_mapping ? get_map_button() : 0, phosphor_mapping ? dev : "");
 		send_line(i, out);
+		return;
+	}
+	if (!strcmp(arg, "start core"))
+	{
+		// in a game: the core's own buttons (the OSD's Define buttons, as menu.cpp starts it), for the in-game menu
+		if (is_menu()) { send_line(i, "{\"ok\":false,\"error\":\"no game is running\"}"); return; }
+		if (owner != i && ingame_client != i) { send_line(i, "{\"ok\":false,\"error\":\"take the screen first (screen phosphor)\"}"); return; }
+		if (input_map_running()) { send_line(i, "{\"ok\":false,\"error\":\"a mapping is already running\"}"); return; }
+		parse_buttons();
+		phosphor_map_vidpid = 0;
+		phosphor_mapping = 1;
+		mp.client = i;
+		mp.step = -100;
+		mp.dev = 0;
+		mp.core = joy_bcount ? joy_bcount + 4 : 8;
+		start_map_setting(mp.core);
+		if (!input_map_running()) { phosphor_mapping = 0; mp.client = -1; mp.core = 0; send_line(i, "{\"ok\":false,\"error\":\"this Main can't map buttons\"}"); return; }
+		send_line(i, "{\"ok\":true}");
 		return;
 	}
 	if (owner != i || !is_menu()) { send_line(i, "{\"ok\":false,\"error\":\"take the screen first (screen phosphor)\"}"); return; }
@@ -253,6 +308,13 @@ static void map_command(int i, const char *arg)
 	}
 	if (!phosphor_mapping) { send_line(i, "{\"ok\":false,\"error\":\"no mapping running\"}"); return; }
 	if (!strcmp(arg, "cancel")) { send_line(i, "{\"ok\":true}"); map_end(0); return; }
+	if (!strcmp(arg, "skip") && mp.core)
+	{
+		int b = get_map_button();
+		if (b >= 0) input_map_jump(b + 1);
+		send_line(i, "{\"ok\":true}");
+		return;
+	}
 	if (!strcmp(arg, "skip"))
 	{
 		int b = get_map_button(), to;
@@ -274,23 +336,38 @@ static void map_poll(void)
 	if (phosphor_map_cancel || !input_map_running()) { phosphor_map_cancel = 0; map_end(0); return; }   // cancelled, or stopped some other way
 	// joymap v4's holds on the controller (1 s): Right skips, Left goes back, Select cancels, Start finishes. Taken here,
 	// not by MiSTer's menu (menu.cpp leaves them while Phosphor maps): it's hidden, and a held Select would open it
+	if (mp.core && (get_map_vid() || get_map_pid()) && get_map_type() && !has_default_map() && !get_map_set())
+	{
+		// (as the OSD: a core's buttons go on top of the controller's own mapping, made in the menu first)
+		map_end(0, "This controller needs mapping first: Settings > Controllers");
+		return;
+	}
 	switch (poll_map_hold_action())
 	{
-	case 1: { int b = get_map_button(); if (b >= SYS_BTN_X && b < SYS_MAP_POS_OSD) input_map_jump(b + 1); else if (b < 0) input_map_jump(b < -2 ? -2 : 0); break; }
+	case 1: { int b = get_map_button(); if (mp.core) { if (b >= 0) input_map_jump(b + 1); } else if (b >= SYS_BTN_X && b < SYS_MAP_POS_OSD) input_map_jump(b + 1); else if (b < 0) input_map_jump(b < -2 ? -2 : 0); break; }
 	case 2: step_back_map_setting(); break;
 	case 4: map_end(0); return;
 	case 8: map_end(1); return;
 	}
 	int b = get_map_button();
-	if (b >= MAP_COUNT) { map_end(1); return; }
+	if (b >= (mp.core ? mp.core : MAP_COUNT)) { map_end(1); return; }
 	uint32_t d = input_map_dev_vidpid();
 	if (b != mp.step || d != mp.dev)
 	{
-		char ev[128], dev[16];
+		char ev[192], dev[16], name[48] = "";
 		mp.step = b;
 		mp.dev = d;
 		map_dev(dev, sizeof(dev), d);
-		snprintf(ev, sizeof(ev), "{\"event\":\"map\",\"step\":%d,\"dev\":\"%s\"}", b, dev);
+		if (mp.core)                       // (the core's step: a direction, or its button by the name it gives it)
+		{
+			static const char *const D[] = { "Right", "Left", "Down", "Up" };
+			const char *n = b < 0 ? "" : b < 4 ? D[b] : b - 4 < joy_bcount ? joy_bnames[b - 4] : "";
+			int k = 0;
+			for (; *n && k < (int)sizeof(name) - 2; n++) if (*n != '"' && *n != '\\' && *n >= 32) name[k++] = *n;
+			name[k] = 0;
+		}
+		snprintf(ev, sizeof(ev), "{\"event\":\"map\",\"step\":%d,\"dev\":\"%s\"%s%s%s}", b, dev,
+			mp.core ? ",\"name\":\"" : "", name, mp.core ? "\"" : "");
 		if (mp.client >= 0 && cl[mp.client].fd >= 0) send_line(mp.client, ev);
 	}
 }
@@ -839,11 +916,21 @@ void phosphor_file_loaded(const char *path)
 	snprintf(cur_file, sizeof(cur_file), "%s", path ? path : "");
 }
 
+// the game running: the file loaded into the core, or (an arcade game) the .mra it was started from, which is the game
+// itself (Main started from it: its path is the core's, user_io_init); an .mgl only until its file is loaded
+static const char *running_file(void)
+{
+	if (cur_file[0] || is_menu()) return cur_file;
+	const char *x = get_rbf_path();
+	size_t l = x ? strlen(x) : 0;
+	return l > 4 && !strcasecmp(x + l - 4, ".mra") ? x : cur_file;
+}
+
 static void status_line(char *out, size_t n)
 {
 	char core[128], file[2100];
 	json_str(core, sizeof(core), user_io_get_core_name());
-	json_str(file, sizeof(file), cur_file);
+	json_str(file, sizeof(file), running_file());
 	snprintf(out, n, "{\"ok\":true,\"core\":\"%s\",\"menu\":%s,\"osd\":%s,\"fb\":%s,\"owner\":\"%s\",\"sheet\":%s,\"file\":\"%s\"}",
 		core, is_menu() ? "true" : "false", user_io_osd_is_visible() ? "true" : "false",
 		video_fb_state() ? "true" : "false", owner >= 0 ? "phosphor" : "main", sheet_client >= 0 ? "true" : "false", file);
@@ -1117,9 +1204,12 @@ static void command(int i, char *line)
 		if (is_menu()) { send_line(i, "{\"ok\":false,\"error\":\"no game is running\"}"); return; }
 		static char t[16384];
 		int k = snprintf(t, sizeof(t), "{\"ok\":true,\"core\":\"%s\",\"lines\":[", user_io_get_core_name());
+		// (item 1 is the core-wide field, often empty: "SXB;;-;O[2:1],..." as most arcade cores have it; Main's menu
+		// starts at item 2, so an empty one here is "" and the lines go on, as Main reads them)
 		for (int n = 0; k < (int)sizeof(t) - 600; n++)
 		{
 			char *p = user_io_get_confstr(n);
+			if (!p && n == 1) p = (char *)"";
 			if (!p) break;
 			k += snprintf(t + k, sizeof(t) - k, "%s\"", n ? "," : "");
 			for (const char *c = p; *c && k < (int)sizeof(t) - 520; c++)
@@ -1131,7 +1221,7 @@ static void command(int i, char *line)
 		}
 		// each line as the OSD shows it: '.' shown, 'h' hidden, 'd' disabled (the core's OSD mask, menu_conf_state)
 		k += snprintf(t + k, sizeof(t) - k, "],\"state\":\"");
-		for (int n = 0; k < (int)sizeof(t) - 4 && user_io_get_confstr(n); n++) t[k++] = n ? menu_conf_state(n) : '.';
+		for (int n = 0; k < (int)sizeof(t) - 4 && (n == 1 || user_io_get_confstr(n)); n++) t[k++] = n ? menu_conf_state(n) : '.';
 		snprintf(t + k, sizeof(t) - k, "\"}");
 		send_line(i, t);
 	}
@@ -1304,6 +1394,45 @@ static void command(int i, char *line)
 	}
 	else if (!strcmp(line, "crt") || !strncmp(line, "crt ", 4)) crt_command(i, line[3] ? line + 4 : NULL);
 	else if (!strncmp(line, "map_", 4)) map_command(i, line + 4);
+	else if (!strcmp(line, "buttons"))
+	{
+		if (is_menu()) { send_line(i, "{\"ok\":false,\"error\":\"no game is running\"}"); return; }
+		if (!phosphor_mapping) parse_buttons();          // (the menu's mapping puts its own names in while it runs)
+		static char t[4096];
+		int k = snprintf(t, sizeof(t), "{\"ok\":true,\"names\":[");
+		for (int b = 0; b < joy_bcount && k < (int)sizeof(t) - 200; b++)
+		{
+			k += snprintf(t + k, sizeof(t) - k, b ? ",\"" : "\"");
+			for (const char *c = joy_bnames[b]; *c && k < (int)sizeof(t) - 100; c++)
+			{
+				if (*c == '"' || *c == '\\') t[k++] = '\\';
+				t[k++] = (*c >= 32 && *c < 127) ? *c : ' ';
+			}
+			t[k++] = '"';
+		}
+		for (int kind = 2; kind >= 1; kind--)
+		{
+			k += snprintf(t + k, sizeof(t) - k, kind == 2 ? "],\"test\":[" : "],\"service\":[");
+			for (int b = 0, f = 1; b < joy_bcount && k < (int)sizeof(t) - 20; b++)
+				if (service_name(joy_bnames[b]) == kind) { k += snprintf(t + k, sizeof(t) - k, f ? "%d" : ",%d", b); f = 0; }
+		}
+		snprintf(t + k, sizeof(t) - k, "],\"press\":%s}", jhold_seen ? "true" : "false");
+		send_line(i, t);
+	}
+	else if (!strncmp(line, "press ", 6))
+	{
+		int b = -1, ms = 400;
+		sscanf(line + 6, "%d %d", &b, &ms);
+		if (is_menu()) { send_line(i, "{\"ok\":false,\"error\":\"no game is running\"}"); return; }
+		if (!jhold_seen) { send_line(i, "{\"ok\":false,\"error\":\"this Main can't press a button\"}"); return; }
+		if (b < 0 || b >= 28) { send_line(i, "{\"ok\":false,\"error\":\"press N [MS]: N is the core's button\"}"); return; }
+		if (ms < 50) ms = 50;
+		if (ms > 5000) ms = 5000;
+		jhold.player = 0;
+		jhold.mask = 1u << (4 + b);                      // (bits 0-3 the directions, then the core's buttons in order)
+		jhold.until = GetTimer(ms);
+		send_line(i, "{\"ok\":true}");
+	}
 	else if (!strncmp(line, "card_read ", 10)) card_command(i, line + 10, 0);
 	else if (!strncmp(line, "card_write ", 11)) card_command(i, line + 11, 1);
 	else if (!strncmp(line, "card_raw ", 9)) card_raw_command(i, line + 9);

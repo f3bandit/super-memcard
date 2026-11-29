@@ -107,6 +107,16 @@ def inp(s):
     # (stock Main's "else if (video_fb_state())"; a fork may add to it: Zaparoo's "|| alt_launcher_active()", 3S-ARM's
     # "&& !input_joy_passthrough". Phosphor's branch goes before it and takes a button only while Phosphor's own
     # menu is shown (phosphor_pad), so the fork's branch still gets every other one)
+    # a core button Phosphor's in-game menu presses (its Service menu: press N MS, phosphor.cpp), into the player's
+    # buttons every loop; a Main without this loop keeps working, and phosphor.cpp says it can't press ("press":false)
+    s, n = re.subn(r'(?m)^(\t+)joy_mask\[i\] = build_joy_mask\(i\);',
+                   lambda m: m.group(1) + 'joy_mask[i] = build_joy_mask(i) | phosphor_joy_extra(i);   // Phosphor: a button its in-game menu presses (Service)',
+                   s, count=1)
+    if n:
+        s = once(s, '#include "phosphor.h"   // Phosphor\'s in-game link\n',
+                 '#include "phosphor.h"   // Phosphor\'s in-game link\nuint32_t phosphor_joy_extra(int player);\n')
+    else:
+        print('input.cpp: no joy_mask loop: Phosphor can\'t press a core button in this Main')
     m = re.search(r'(?m)^\t\telse if \(video_fb_state\(\)(?: (?:\|\||&&) [^\n]*)?\)\n', s)
     assert m, 'input.cpp: else if (video_fb_state())'
     return (s[:m.start()] +
