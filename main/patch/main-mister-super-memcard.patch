@@ -17,7 +17,7 @@ index b64cfe5..9e42672 100644
 +	smc_shim_leave_game();   // Super MemCard: the game's own save written first (its core saves when the OSD opens)
  	OsdDisable();
  	static char path[1024];
-+	if (strcasecmp(name, "menu.rbf")) smc_shim_core_start(name, xml);   // Super MemCard: the game about to run
++	if (name && strcasecmp(name, "menu.rbf")) smc_shim_core_start(name, xml);   // Super MemCard: the game about to run (none: the menu core, Main 20261203)
  	int ret = 0;
  
  	if(cfg)
